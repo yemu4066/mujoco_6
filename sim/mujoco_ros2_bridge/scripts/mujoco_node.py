@@ -275,8 +275,16 @@ class MujocoSimNode(Node):
         viewer = None
         if self.use_viewer and os.environ.get('DISPLAY'):
             try:
-                viewer = mujoco.viewer.launch_passive(self.model, self.data)
-                self.get_logger().info('MuJoCo viewer 已启动')
+                # 关掉左右两侧的 ImGui 面板：MuJoCo 没有「面板宽度」参数，
+                # 而 HiDPI 屏（GLFW 识别成 2 倍缩放）会把面板字号一起放大，
+                # 左右各占掉几百像素，中间视图被挤得只剩一条。
+                # 调试信息走 Foxglove（/plan、/costmap、/speed 等），这里只看车。
+                viewer = mujoco.viewer.launch_passive(
+                    self.model, self.data,
+                    show_left_ui=False,
+                    show_right_ui=False,
+                )
+                self.get_logger().info('MuJoCo viewer 已启动（左右面板已隐藏）')
             except Exception as exc:  # pragma: no cover - 取决于显示环境
                 self.get_logger().error(f'viewer 启动失败，转无头模式: {exc}')
                 viewer = None
