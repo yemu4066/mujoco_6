@@ -1,81 +1,57 @@
-# mujoco_6
+# nav — 舵轮底盘导航工具包
 
-舵轮底盘（四轮独立转向、车头锁死）的 **A\* 全局规划 + acados MPC 路径跟踪**，纯 Python，
-配套 MuJoCo 仿真桥。
+纯 Python 的 **A\* 全局规划 + acados MPC 路径跟踪**，主逻辑 `import` 即用，**不依赖 ROS**。
+
+```
+你的目标点 (x, y, yaw)
+        ↓
+   A* 栅格规划 + 路径平滑（拉直 → 圆弧倒角 → 重采样）
+        ↓
+   速度剖面 v(s)（按曲率 / 通道宽度限速）
+        ↓
+   acados MPC 跟踪 → 每帧输出 (vx, vy, wz)
+```
+
+三阶段状态机：`平移(TRACK)` → `原地自转(ALIGN)` → `到点(ARRIVED)`。
+底盘车头锁死（`ω ≡ 0`），靠四轮独立转向角 `α` 实现全向移动。
 
 ---
 
-## 一、快速开始
+## 一、安装
 
-### 作为库使用
+```bash
+pip install numpy scipy pyyaml casadi acados_template
+```
+
+首次运行会在**当前工作目录**生成 `c_generated_code/` 和 `mpc_ocp.json`（acados 编译求解器，约 1.4 s），之后走缓存。
+
+> `c_generated_code/` 与工作目录绑定，建议固定在同一目录启动主逻辑，否则每次换目录都会重编。
+
+---
+
+## 二、最小用法
 
 ```python
 from nav import Navigation
 
-nav = Navigation(map_yaml='maps/rc2027.yaml')   # 首次初始化会编译 acados，约 1.4 s
+# ① 初始化（约 1.4 s，程序启动时做一次）
+nav = Navigation(map_yaml='maps/rc2027.yaml')
 
-if not nav.set_goal(2.3, -1.3, yaw=0.0):        # False = 不可达，原因见 nav.last_error
-    print(nav.last_error)
+# ② 设目标 —— 只在目标变化时调，不要每帧调（见 §五）
+ok = nav.set_goal(x, y, yaw, pose=(cur_x, cur_y, cur_yaw))
+if not ok:
+    print('不可达：', nav.last_error)
 
-cmd = nav.update(x, y, yaw)                     # 每帧调用，约 1.3 ms
-if cmd is not None:
+# ③ 每帧喂位姿、取速度
+cmd = nav.update(cur_x, cur_y, cur_yaw)
+if cmd is None:
+    print('到达并停稳')          # nav.phase == 'ARRIVED'
+else:
     vx, vy, wz = cmd
+    send_to_chassis(vx, vy, wz)
 ```
 
-acados 的生成物（`c_generated_code/`、`mpc_ocp.json`）落在当前工作目录，已在 `.gitignore` 里，
-只生成一次。建议固定在工作区根目录运行。
-
-### 仿真
-
-需要 ROS 2 与 `~/ros2_ws` 工作区（`src/mujoco_ros2_bridge` 指向本仓库的 `sim/mujoco_ros2_bridge`）。
-
-```bash
-cd ~/ros2_ws && colcon build --packages-select mujoco_ros2_bridge && source install/setup.bash
-```
-
-| 场景 | 命令 |
-|---|---|
-| **rc2027 完整赛场** | `ros2 launch mujoco_ros2_bridge bridge.launch.py` |
-| **20×20 空白场** | `ros2 launch mujoco_ros2_bridge bridge_empty.launch.py` |
-| **L2 对抗场（"申"字形）** | `ros2 launch mujoco_ros2_bridge bridge_l2.launch.py` |
-
-三个 launch 都会自动起 `nav_node` 和 Foxglove。
-
----
-
-## 二、场景与地图
-
-**PGM 地图和 MuJoCo 的 XML 没有任何关联**——改一个不会自动改另一个，必须手工保持一致。
-
-| 场景 | 地图 | 尺寸 | 内容 |
-|---|---|---|---|
-| **rc2027** | `maps/rc2027.yaml` | 11.2 m | 完整赛场（围栏、L1/L2 台面、坡道、台阶） |
-| **L2 对抗** | `maps/l2_arena.yaml` | 5.5 × 3.1 m | "申"字形：中央 3×3 + 东西两翼 1.2×1.2 |
-| **空白场** | `maps/empty_20x20.yaml` | 20 m | 纯空白 |
-
-调试用地地图：
-
-| 文件 | 内容 |
-|---|---|
-| `debug_arena_10m/20m` | 空白 + 10 cm 围栏，**实车调试推荐**（纯空白没有边界，A\* 会往外规划） |
-| `debug_empty_10m` | 纯空白，用来看 A\* 在无障碍下的行为 |
-
-### 自造地图
-
-1. 画一张 PGM（0 = 障碍，254 = 空闲，205 = 未知），分辨率 0.05 m/格
-2. 写同名 `.yaml`：
-
-```yaml
-image: your_map.pgm
-mode: trinary
-resolution: 0.05
-origin: [-5.0, -5.0, 0.0]    # 世界坐标左下角
-negate: 0
-occupied_thresh: 0.65
-free_thresh: 0.196
-```
-
-3. `-p map:=your_map` 启动（自动补 `maps/` 和 `.yaml`，也接受绝对路径）
+`update()` 返回的 **`(vx, vy)` 是世界系速度**，`wz` 是角速度（车头锁死时通常为 0）。
 
 ---
 
@@ -86,128 +62,43 @@ free_thresh: 0.196
 | 参数 | 默认 | 含义 |
 |---|---|---|
 | `car_length` / `car_width` | 0.60 / 0.60 m | 车体外廓 |
-| `car_sweep_radius` | 0.424 m | 外接圆 = `hypot(L,W)/2`。「车体到障碍」要按它算 |
-| `inscribed_radius` | 0.45 m | 小于此距离 → `LETHAL`（不可通行） |
-| `inflation_radius` | 0.90 m | 大于此距离 → 无代价；中间按 2.5 次幂衰减 |
+| `car_sweep_radius` | 0.424 m | 外接圆 = `hypot(L,W)/2` |
+| `inscribed_radius` | 0.45 m | 小于此距离 → 不可通行（`LETHAL`） |
+| `inflation_radius` | 0.90 m | 大于此距离 → 无代价 |
 
-`inscribed_radius` 是「车体最坏朝向下的外接圆半径」，不是车宽一半。取小了会让 A\* 认为
-能走的地方车体实际侵入。
+`inscribed_radius` 是「车体最坏朝向下的外接圆半径」，**不是车宽一半**。设大了会把连通区域切碎导致 A\* 无解，设小了车体会侵入障碍——换场地要重新标定。
 
-### 路径平滑
-
-三步：视线拉直 → 圆弧倒角 → 5 cm 稠密重采样。**没有开关，永远开启。**
-
-| 参数 | 默认 | 含义 |
-|---|---|---|
-| `smooth_loss` | 0.03 m | 允许比原路径再贴墙多少。调大会让圆弧切得更狠但余量被吃掉 |
-| `smooth_radius` | 0.35 m | 圆弧半径，放不下时自动缩到 0.75/0.5/0.35 倍 |
-| `smooth_adaptive` | 0.58 m | 折点附近余量小于它就不倒角（窄区保护） |
-
-平滑失败时**整条回退 A\* 原样**——宁可锯齿也不给一条更急的路径。
-
-### 速度剖面
-
-速度只由路径的**拐弯**决定：直道一律 `speed_wide`，弯道按曲率/转向速率压，掉头按制动距离压。
-逐点取最小值后再做一次「后向刹车 + 前向加速」包络扫描。
+### 速度
 
 | 参数 | 默认 | 含义 |
 |---|---|---|
 | `ref_speed` / `speed_wide` | 4.0 m/s | 直道最高速 |
-| `speed_min` | 1.20 m/s | 弯道速度下限。视野 = `v·dt·N`，压低它会缩短前视距离 |
+| `speed_min` | 1.20 m/s | 弯道速度下限 |
 | `lat_acc_max` | 7.0 m/s² | 横向加速度上限 |
-| `k_steer_limit` | 3.4 | 转向速率限速系数，`v <= k·R` |
-| `dalpha_max` | 6.0 rad/s | 转向速率上限，**必须与 `mpc_acados.py` 的 `dα` 约束一致** |
-| `dv_max` | 3.0 m/s² | 折返制动能力，**必须与 `dv` 约束一致** |
+| `k_steer_limit` | 3.4 | `v <= k·R` |
+| `dalpha_max` | 6.0 rad/s | 转向速率上限，**必须与 MPC 的 `dα` 约束一致** |
+| `dv_max` | 3.0 m/s² | 制动能力，**必须与 MPC 的 `dv` 约束一致** |
 | `speed_lookahead` | 2.4 m | 取 `[s, s+它]` 区间内的最小限速 |
 
-### 动态避障
+### 路径平滑
 
-```python
-self.enable_dynamic_obstacles = True     # 关掉后 set_scan / set_obstacle_points 直接 return
-```
-
-| 参数 | 默认 | 作用 |
+| 参数 | 默认 | 含义 |
 |---|---|---|
-| `dynamic_inflate_radius` | 0.40 m | 障碍周围按 `LETHAL` 处理的半径 → A\* 绕它多远 |
-| `block_threshold` | 0.30 m | 障碍表面距**剩余路径**多近才触发重规划 |
-| `replan_interval` | 0.25 s | 最快重规划间隔 |
-| `blocked_retry_interval` | 0.60 s | 被堵死时多久重试 |
-| `dyn_stop_gap` | 0.10 m | 净间隙 ≤ 此值 → 速度 0 |
-| `dyn_full_gap` | 2.00 m | 净间隙 ≥ 此值 → 不限速 |
-| `dyn_brake_a` | 3.0 m/s² | 中间段 `v = sqrt(2·a·(gap − stop_gap))` |
+| `smooth_loss` | 0.03 m | 允许比原路径再贴墙多少 |
+| `smooth_radius` | 0.35 m | 圆弧半径，放不下时自动缩 |
+| `smooth_adaptive` | 0.58 m | 折点余量小于它就不倒角（窄区保护） |
 
-**两个判据用的距离口径不同，别混：**
+平滑失败时**整条回退 A\* 原样**。没有开关，永远开启。
 
-| 模块 | 口径 | 管什么 |
+### MPC
+
+| 参数 | 默认 | 含义 |
 |---|---|---|
-| `_speed_cap_from_obstacles` | **我方车体 ↔ 对方车体** | 两车贴多近 → 该多慢 |
-| `_obstacle_blocks_path` | **障碍 ↔ 剩余路径** | 路径是否被挡 → 要不要重规划 |
+| `mpc_dt` | 0.01 s | **必须等于主逻辑的实际调用周期** |
+| `mpc_horizon` | 175 | 预测 1.75 s |
+| `v_max` | 5.0 m/s | 输出限幅 |
 
-**约束：`block_threshold` 必须小于 `dynamic_inflate_radius`**，否则 A\* 刚绕开又判挡路，
-变成每 `replan_interval` 重规划一次、路径乱变。
-
-**净间隙 ↔ 实际距离**：`车心距 = gap + car_sweep_radius + 对方外接圆半径`。
-对方是 650×650 方块时外接圆 0.46 m，所以 `gap=0.10 ⇔ 0.98 m`、`gap=2.00 ⇔ 2.88 m`。
-
-数据链路：
-
-```
-真机 /scan  ──┐
-              ├─→ nav.set_scan / set_obstacle_points ─→ _dynamic_points
-仿真 /obstacles┘                                            ↓
-                             手动 /debug_obstacle ─→ _manual_points（独立层）
-                                                    ↓
-                                    _planning_cost()：膨胀成 LETHAL
-                                                    ↓
-                    _obstacle_blocks_path() → 触发 set_goal(is_replan=True)
-```
-
-### 脱困
-
-`stuck_frames_threshold = 30`：连续 30 帧没有进展就触发，用 `_kick_direction()` 沿
-「指向前方最近参考点」的方向强制推一下。
-
-### 规划器
-
-```python
-GridPlanner(costmap, theta=False)    # False = 标准 8 邻域 A*（当前使用）
-```
-
-Theta\* 能砍掉一半折点，但规划慢 2~3 倍、路径更贴墙、平滑后曲率不稳定。
-
----
-
-## 四、MPC
-
-```python
-mpc_dt = 0.01        # 100 Hz，必须与实际调用频率一致
-mpc_horizon = 175    # 预测 1.75 s
-```
-
-时间尺度必须匹配调用频率，否则模型里的加速度会被放大若干倍。
-
-| 约束 | 值 | 说明 |
-|---|---|---|
-| `v` | ±5.0 m/s | 速度上限（一般够不到） |
-| `α` | ±20π | 只作数值防爆，不是物理约束。**内部状态不做归一化** |
-| `ω` | 0 | 车头锁死 |
-| `dv` | ±3.0 | 与 `dv_max` 同步 |
-| `dα` | ±6.0 | 与 `dalpha_max` 同步 |
-
-**权重（`W`，10 项）**：`[pos_x, pos_y, heading, lateral, v, α, ω, dv, dα, dω]`
-
-```python
-W   = [2.0, 2.0, 1.47, 12.0, 0, 0, 0, 0.01, 0.05, 0.2]
-W_e = [4.0, 4.0, 0.2, 4.0, 0.2, 0.2, 0.2]
-```
-
-- **横向项（`W[3]`）** 是抑制切内角的主力
-- **方向项（`W[2]`）** 本质是横向回线的阻尼：`τ = 1/(v·sqrt(q_lat/W[2]))`，
-  `q_lat = W[0]+W[3]`。`τ` 必须大于转舵滞后 `t_lag = Δα/dα_max`（30° @ 6 rad/s → 0.087 s）
-- **`W[8]`（dα）** 要和方向项一起看：打满舵代价 `W[8]·dα²` 大于歪 90° 代价
-  `W[2]·(π/2)²` 时，优化器宁可歪着也不打舵
-
-改 `W`、`dα`、`n_horizon` 都要重新编译：
+改 `W` / `dα` / `n_horizon` 后必须重编 acados：
 
 ```bash
 rm -rf c_generated_code mpc_ocp.json
@@ -216,79 +107,142 @@ python3 -c "from nav import Navigation; Navigation('maps/rc2027.yaml')"
 
 ---
 
-## 五、调试
+## 四、接口
 
-### Foxglove 可视化话题
+### `Navigation(map_yaml, **参数)`
 
-| 话题 | 类型 | 内容 |
-|---|---|---|
-| `/costmap` | `OccupancyGrid` | 静态 + 动态障碍的代价地图 |
-| `/plan` | `Path` | 平滑后的参考路径（**重规划后会刷新**） |
-| `/plan_corridor` | `MarkerArray` | 路径两侧警戒边界（宽度 = `dynamic_inflate_radius`） |
-| `/brake_zone` | `MarkerArray` | 车周围刹车圈（红）与预警圈（黄） |
-| `/mpc_ref` | `MarkerArray` | MPC 参考点 |
-| `/debug_obstacles` | `MarkerArray` | 手动注入的障碍 |
-| `/odom` / `/cmd_vel` | — | 位姿 / 控制输出 |
-| `/obstacles` | `ObstacleArray` | 仿真障碍真值 |
+构造参数见 §三。
 
-### 手动注入障碍
+### `set_goal(x, y, yaw, pose=None, is_replan=False) -> bool`
 
-| 话题 | 类型 | 作用 |
-|---|---|---|
-| `/debug_obstacle` | `PointStamped` | 点一下加一个障碍（累加） |
-| `/debug_obstacle_clear` | `Empty` | 清空 |
+规划到目标。`False` = 不可达，原因见 `nav.last_error`。
 
-在 Foxglove 3D 面板用 "Publish point" 发到 `/debug_obstacle`。手动障碍存在独立一层
-（`_manual_points`），不会被 `/obstacles` 每帧冲掉。
+- `pose` 省略时用上次 `update()` 的位姿
+- `is_replan=True` 表示「障碍挡路触发的重规划」，**不是新任务**——不重置速度状态、不触发起步对齐窗口
 
-### 监控量
+### `update(x, y, yaw) -> (vx, vy, wz) | None`
 
-```python
-nav.phase                 # IDLE / TRACK / ALIGN / ARRIVED
-nav.blocked               # 是否被堵死
-nav.last_error            # 最近一次 set_goal 失败的原因
-nav.last_lateral          # 横向偏差 [m]，正 = 偏左
-nav.path_version          # 每次规划 +1，用于检测重规划
-nav.mpc.last_aug_state    # (v, α, ω)，α 不归一化
-nav.mpc.ref_speed         # 当前参考推进速度
-nav.raw_path              # A* 原始输出
-nav.path                  # 平滑后
-```
+喂位姿拿速度。返回 `None` = 已到达并停稳。单帧约 1.3 ms。
+
+`update()` 内部可能在障碍挡路时**同步触发重规划**（A\* + 平滑 70~150 ms 阻塞），这段时间控制输出冻结。
+
+### `cancel() -> None`
+
+放弃当前目标，回到 `IDLE`。
+
+### 只读属性
+
+| 属性 | 说明 |
+|---|---|
+| `nav.phase` | `IDLE` / `TRACK` / `ALIGN` / `ARRIVED` |
+| `nav.blocked` | 是否被障碍堵死 |
+| `nav.last_error` | 最近一次 `set_goal` 失败原因 |
+| `nav.last_lateral` | 横向偏差 [m]，正 = 偏左 |
+| `nav.path_version` | 每次规划 +1，可用来检测重规划 |
+| `nav.path` / `nav.raw_path` | 平滑后 / A\* 原始路径 |
 
 ---
 
-## 六、坐标系
+## 五、⚠ 与主逻辑对接的三条铁律
+
+这三条都是实车上踩过的坑。
+
+### ① 不要每帧调 `set_goal`
+
+`set_goal` 是「新任务」语义，每次调用都会：
+
+```python
+self.mpc.last_aug_state = np.zeros(3)    # v / α / ω 全部清零
+self.mpc.startup_hold = (...)            # 触发 0.10 m/s 的起步对齐窗口
+self._phase = TRACK
+```
+
+`v` 被清零后受 `dv = 3.0 m/s²` 约束，每步只能加速 `3.0 × dt`。若每帧都调，速度永远爬不上去：
+
+| 调用方式 | 实测稳态速度（dt=0.01） |
+|---|---|
+| 只设一次 | **2.07 m/s** |
+| 每 100 帧重设 | 1.04 m/s |
+| 每 20 帧重设 | 0.32 m/s |
+| **每帧重设** | **0.03 m/s** ← 超龟速 |
+
+正确写法：
+
+```python
+if goal != self._last_goal:
+    nav.set_goal(*goal, pose=pose)
+    self._last_goal = goal
+```
+
+### ② `mpc_dt` 必须等于实际调用周期
+
+MPC 内部模型是 `x_{k+1} = x_k + v·dt`。`dt` 与实际周期不符时，速度会被系统性缩放：
+
+| 设定 | 实际周期 | 稳态速度 |
+|---|---|---|
+| `mpc_dt=0.01` | 10 ms（100 Hz） | 2.07 m/s ✓ |
+| `mpc_dt=0.01` | 50 ms（20 Hz） | 1.77 m/s |
+| `mpc_dt=0.01` | 100 ms（10 Hz） | 1.29 m/s |
+
+按 `dt = 1/实际频率` 传参。`asyncio.sleep()` 不保证精度，**建议实测一次循环周期**。
+
+### ③ `ref_speed` 在新版里只是兜底
+
+旧版（11.9）的车速由 `ref_speed` 直接决定；**新版改成由速度剖面 `v(s)` 决定**，`ref_speed` 只在剖面缺失时兜底。所以：
+
+- 想让车跑快，调构造参数 `ref_speed`（= `speed_wide`），不是运行时改 `nav.ref_speed`
+- 若发现车速恒等于某个小值，先打印 `nav.mpc.speed_profile is not None`
+
+---
+
+## 六、动态避障
+
+```python
+nav.enable_dynamic_obstacles = True     # 关掉后 set_scan / set_obstacle_points 直接 return
+```
+
+```python
+def on_scan(msg):
+    nav.set_scan(msg)        # sensor_msgs/LaserScan，车体系
+```
+
+**⚠ `set_scan()` 会忽略 `msg.frame_id`**，一律当作数据已在车体系。雷达不装在车体正中心时必须先做外参变换。
+
+| 参数 | 默认 | 作用 |
+|---|---|---|
+| `dynamic_inflate_radius` | 0.40 m | 障碍周围按 `LETHAL` 处理的半径 |
+| `block_threshold` | 0.30 m | 障碍距剩余路径多近才触发重规划 |
+| `replan_interval` | 0.25 s | 最快重规划间隔 |
+| `dyn_stop_gap` | 0.10 m | 净间隙 ≤ 此值 → 速度 0 |
+| `dyn_full_gap` | 2.00 m | 净间隙 ≥ 此值 → 不限速 |
+
+**约束：`block_threshold` 必须小于 `dynamic_inflate_radius`**，否则 A\* 刚绕开又判挡路，会陷入反复重规划。
+
+没有雷达时可用 `nav.set_obstacle_points([(x,y), ...])` 注入世界坐标点。
+
+---
+
+## 七、坐标系
 
 | 项 | 约定 |
 |---|---|
-| 世界系 | `map`，右手系，x 向东、y 向北 |
-| 车体系 | `base_link`，x 向前、y 向左 |
+| 世界系 | `map`，右手系，x 东、y 北 |
+| 车体系 | x 前、y 左 |
 | 角度 | 弧度，`atan2` 约定 |
-| 距离 | 米，地图分辨率 0.05 m/格 |
-| 速度输出 | `(vx, vy)` 世界系速度 + `wz` 角速度 |
+| 输出 | `(vx, vy)` **世界系**速度 + `wz` 角速度 |
 
 ---
 
-## 七、已知限制
+## 八、已知限制
 
-**① 窄通道无法平滑**
-通道中心离墙余量小于车体外接圆时，圆弧放不下，那段保留 A\* 原折线。
-
-**② `inscribed_radius` 与场地绑定**
-设得过大（如 0.45 以上遇到窄口）会把连通区域切成互不连通的几块，A\* 直接无解。
-换场地要重新标定。
-
-**③ 重规划同步阻塞**
-`set_goal()` 在 `update()` 里直接调用，A\* + 平滑约 70~150 ms，期间控制输出冻结。
-障碍加得太近会来不及。
-
-**④ 车头锁死**
-`ω ≡ 0`，转向完全靠 `α`。好处是全向移动，坏处是弯道受 `dα` 限制——
-半径 0.35 m 的弯最高只能约 1 m/s。
+1. **窄通道无法平滑** —— 通道余量小于外接圆时，那段保留 A\* 原折线。
+2. **`inscribed_radius` 与场地绑定** —— 换场地必须重新标定。
+3. **重规划同步阻塞** —— `update()` 里直接跑 A\*，70~150 ms 控制冻结。
+4. **`α` 是纯积分** —— MPC 里的 `α` 是模型预测值，不是实测舵角，实车滞后/打滑会漂移。
 
 ---
 
-## 八、目录结构
+## 九、目录
 
 ```
 nav/
@@ -299,20 +253,20 @@ nav/
   grid.py            栅格索引/坐标转换
   mpc_core/
     mpc_acados.py    MPC 建模与求解
-    linear.py        路径参数化（SplinePlanner）
+    linear.py        路径参数化
 maps/                地图（.yaml + .pgm）
-sim/                 MuJoCo 仿真桥与 ROS 接口
-tests/               导航节点、自检脚本
+  rc2027             比赛场地
+  debug_arena_10m/20m  带 10 cm 围栏，实车调试推荐
+  debug_empty_10m    纯空白，看无障碍时的行为
+tests/
+  check_names.py     语法 + 未定义名称检查
 ```
 
 ---
 
-## 九、自检
+## 十、自检
 
 ```bash
-# 语法 + 未定义名称检查（能抓住 NameError 类问题）
 python3 tests/check_names.py
-
-# 地图能否加载
 python3 -c "from nav.map import load_map; load_map('maps/rc2027.yaml')"
 ```
